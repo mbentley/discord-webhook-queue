@@ -222,7 +222,28 @@ func (e *Engine) transitionToProbing() {
 	}
 }
 
+// sendToDiscord delivers msg and classifies the outcome. Any error is scrubbed
+// of the webhook token before being returned, because errors are both logged
+// and stored in last_error (which GET /queue exposes). Go's HTTP client embeds
+// the full request URL in transport errors, e.g.
+// `Post "https://discord.com/api/webhooks/{id}/{token}": dial tcp: ...`.
 func (e *Engine) sendToDiscord(ctx context.Context, msg *store.Message) sendResult {
+	res := e.send(ctx, msg)
+	if res.err != nil {
+		res.err = redactToken(res.err, msg.WebhookToken)
+	}
+	return res
+}
+
+// redactToken replaces every occurrence of token in err's message with <redacted>.
+func redactToken(err error, token string) error {
+	if token == "" || !strings.Contains(err.Error(), token) {
+		return err
+	}
+	return errors.New(strings.ReplaceAll(err.Error(), token, "<redacted>"))
+}
+
+func (e *Engine) send(ctx context.Context, msg *store.Message) sendResult {
 	url := fmt.Sprintf("https://discord.com/api/webhooks/%s/%s", msg.WebhookID, msg.WebhookToken)
 	if msg.Query != "" {
 		// Forward sender-supplied query params (thread_id, wait, with_components).

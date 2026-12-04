@@ -81,6 +81,8 @@ INFO http response status=204 duration=9ms
 
 Handler-level logs (e.g., `message enqueued`) appear between these two lines in the natural execution order. The response line deliberately omits method/path to avoid looking like a second request.
 
+**Webhook tokens must never be logged or exposed.** `redactPath` (server.go) rewrites ingest paths to `/webhooks/{id}/<redacted>` in the request log, and `sendToDiscord` (delivery.go) scrubs the token from every delivery error before it is logged or stored in `last_error` — Go's HTTP client embeds the full request URL in transport errors.
+
 ## Key quirk: Expect header stripping
 
 `discord.sh` sends `Expect: application/json`, which Go's HTTP server would reject with 417. The `expectStrippingListener` in `server/server.go` wraps the TCP listener and rewrites each connection's header stream before Go parses it, dropping any `Expect` value that isn't `100-continue`. This is invisible to handlers. When behind nginx, nginx strips these headers first so the workaround is redundant but harmless.

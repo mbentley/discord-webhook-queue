@@ -172,7 +172,7 @@ func loggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		slog.Info("http request",
 			"method", r.Method,
-			"path", r.URL.Path,
+			"path", redactPath(r.URL.Path),
 			"remote_addr", r.RemoteAddr,
 		)
 		start := time.Now()
@@ -183,6 +183,19 @@ func loggingMiddleware(next http.Handler) http.Handler {
 			"duration", time.Since(start),
 		)
 	})
+}
+
+// redactPath hides the webhook token in ingest paths so it never reaches the
+// logs: /webhooks/{id}/{token} becomes /webhooks/{id}/<redacted>. The webhook
+// ID is kept since it is useful for correlating log lines and is not a secret.
+func redactPath(p string) string {
+	const prefix = "/webhooks/"
+	if rest, ok := strings.CutPrefix(p, prefix); ok {
+		if id, _, found := strings.Cut(rest, "/"); found {
+			return prefix + id + "/<redacted>"
+		}
+	}
+	return p
 }
 
 // Shutdown gracefully stops the HTTP server.
