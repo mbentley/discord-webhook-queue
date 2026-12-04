@@ -174,6 +174,16 @@ func (e *Engine) Run(ctx context.Context) {
 				"err", result.err,
 				"attempt", msg.RetryCount+1,
 			)
+			rejectedCount, _ := e.store.RejectedCount()
+			e.alerter.NotifyRejected(alert.Rejection{
+				MessageID:     msg.ID,
+				WebhookID:     msg.WebhookID,
+				ReceivedAt:    msg.ReceivedAt,
+				ContentType:   msg.ContentType,
+				Payload:       msg.Payload,
+				Error:         result.err.Error(),
+				TotalRejected: rejectedCount,
+			})
 
 		case kindError:
 			if err := e.store.MarkFailed(msg.ID, result.err.Error()); err != nil {

@@ -1,11 +1,16 @@
 package alert
 
 import (
+	"bytes"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"mime"
+	"mime/quotedprintable"
 	"net"
 	"net/smtp"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,11 +25,42 @@ type Alerter struct {
 	failing       bool
 	failureStart  time.Time
 	lastAlertSent time.Time
+
+	// rejections tracks per-webhook rejection email throttling, keyed by webhook ID.
+	rejections map[string]*rejectionThrottle
+}
+
+// rejectionThrottle limits rejection emails to one per webhook per
+// rejectionEmailInterval, counting the rejections that were not emailed.
+type rejectionThrottle struct {
+	lastSent   time.Time
+	suppressed int
+}
+
+const (
+	// rejectionEmailInterval is the minimum gap between rejection emails for the
+	// same webhook, so a deleted webhook that keeps receiving messages can't flood
+	// the inbox. Suppressed rejections are reported in the next email.
+	rejectionEmailInterval = time.Hour
+
+	// maxEmailPayloadBytes caps how much of a rejected payload is included in the email.
+	maxEmailPayloadBytes = 64 * 1024
+)
+
+// Rejection describes a message Discord permanently refused.
+type Rejection struct {
+	MessageID     int64
+	WebhookID     string
+	ReceivedAt    time.Time
+	ContentType   string
+	Payload       []byte
+	Error         string
+	TotalRejected int // rejected messages currently stored, including this one
 }
 
 // New creates a new Alerter.
 func New(cfg *config.Config) *Alerter {
-	return &Alerter{cfg: cfg}
+	return &Alerter{cfg: cfg, rejections: make(map[string]*rejectionThrottle)}
 }
 
 // NotifyUnhealthy is called by the delivery engine when it enters probing mode.
@@ -114,6 +150,111 @@ func (a *Alerter) sendEmail(failureDuration time.Duration, queueDepth int) error
 	return a.dispatch(msg)
 }
 
+// NotifyRejected emails an alert that Discord permanently rejected a message.
+// Sending happens in the background so a slow or unreachable SMTP server never
+// stalls delivery. Emails are throttled to one per webhook per
+// rejectionEmailInterval; rejections in between are counted and reported in the
+// next email for that webhook.
+func (a *Alerter) NotifyRejected(r Rejection) {
+	if !a.cfg.SMTPEnabled() {
+		return
+	}
+
+	a.mu.Lock()
+	st, ok := a.rejections[r.WebhookID]
+	if !ok {
+		st = &rejectionThrottle{}
+		a.rejections[r.WebhookID] = st
+	}
+	now := time.Now()
+	if !st.lastSent.IsZero() && now.Sub(st.lastSent) < rejectionEmailInterval {
+		st.suppressed++
+		suppressed := st.suppressed
+		a.mu.Unlock()
+		slog.Info("rejection email suppressed (one per webhook per hour)",
+			"id", r.MessageID,
+			"webhook_id", r.WebhookID,
+			"suppressed_since_last_email", suppressed,
+		)
+		return
+	}
+	suppressed := st.suppressed
+	st.suppressed = 0
+	st.lastSent = now
+	a.mu.Unlock()
+
+	go func() {
+		if err := a.dispatch(a.rejectionMessage(r, suppressed)); err != nil {
+			slog.Error("failed to send rejection email", "id", r.MessageID, "err", err)
+			// Allow the next rejection for this webhook to try again, and carry the
+			// count forward so the missed ones are still reported.
+			a.mu.Lock()
+			if st.lastSent.Equal(now) {
+				st.lastSent = time.Time{}
+				st.suppressed += suppressed + 1
+			}
+			a.mu.Unlock()
+			return
+		}
+		slog.Info("rejection email sent", "id", r.MessageID, "webhook_id", r.WebhookID)
+	}()
+}
+
+func (a *Alerter) rejectionMessage(r Rejection, suppressed int) []byte {
+	_, port, err := net.SplitHostPort(a.cfg.ListenAddr)
+	if err != nil || port == "" {
+		port = "8080"
+	}
+	queueURL := fmt.Sprintf("http://%s:%s/queue", a.cfg.AlertHostLabel, port)
+
+	subject := fmt.Sprintf("[discord-webhook-queue] %s: message %d rejected by Discord",
+		a.cfg.AlertHostLabel, r.MessageID)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Discord permanently rejected a message queued on %s.\r\n", a.cfg.AlertHostLabel)
+	b.WriteString("It will NOT be retried. It is kept in the queue with status \"rejected\".\r\n\r\n")
+	fmt.Fprintf(&b, "Message ID       : %d\r\n", r.MessageID)
+	fmt.Fprintf(&b, "Webhook ID       : %s\r\n", r.WebhookID)
+	fmt.Fprintf(&b, "Received at      : %s\r\n", r.ReceivedAt.UTC().Format(time.RFC3339))
+	fmt.Fprintf(&b, "Content type     : %s\r\n", r.ContentType)
+	fmt.Fprintf(&b, "Payload size     : %d bytes\r\n", len(r.Payload))
+	fmt.Fprintf(&b, "Discord response : %s\r\n", r.Error)
+	fmt.Fprintf(&b, "Rejected stored  : %d\r\n", r.TotalRejected)
+	if suppressed > 0 {
+		fmt.Fprintf(&b, "\r\n%d other message(s) to this webhook were rejected since the last email\r\n"+
+			"and were not emailed individually. See the queue for details.\r\n", suppressed)
+	}
+	fmt.Fprintf(&b, "\r\nQueue: %s\r\n", queueURL)
+	fmt.Fprintf(&b, "Remove it with: DELETE /queue/%d\r\n", r.MessageID)
+
+	b.WriteString("\r\n---- Payload ----\r\n")
+	b.WriteString(formatPayload(r.ContentType, r.Payload))
+	b.WriteString("\r\n")
+
+	return a.buildMessage(subject, b.String())
+}
+
+// formatPayload renders a rejected payload for the email body: JSON is
+// pretty-printed (truncated at maxEmailPayloadBytes); multipart and other
+// binary-ish payloads are described rather than included.
+func formatPayload(contentType string, payload []byte) string {
+	mediaType, _, _ := mime.ParseMediaType(contentType)
+	if mediaType != "" && mediaType != "application/json" {
+		return fmt.Sprintf("(%s payload not included; retrieve message from the database if needed)", mediaType)
+	}
+
+	var out bytes.Buffer
+	if err := json.Indent(&out, payload, "", "  "); err != nil {
+		out.Reset()
+		out.Write(payload)
+	}
+	if out.Len() > maxEmailPayloadBytes {
+		return string(bytes.ToValidUTF8(out.Bytes()[:maxEmailPayloadBytes], nil)) +
+			fmt.Sprintf("\r\n... (truncated; %d bytes total)", out.Len())
+	}
+	return out.String()
+}
+
 // SendTest sends a test alert email to verify SMTP configuration. Returns an
 // error if SMTP is not configured or if the send fails.
 func (a *Alerter) SendTest() error {
@@ -138,19 +279,31 @@ func (a *Alerter) SendTest() error {
 	return a.dispatch(msg)
 }
 
+// buildMessage assembles a plain-text email. The body is quoted-printable
+// encoded so long lines (e.g. a rejected 2000-character message) stay within
+// SMTP's 998-character line limit. CR/LF are stripped from the subject to
+// prevent header injection via sender-controlled values such as webhook IDs.
 func (a *Alerter) buildMessage(subject, bodyText string) []byte {
+	subject = strings.NewReplacer("\r", " ", "\n", " ").Replace(subject)
+
+	var body bytes.Buffer
+	qp := quotedprintable.NewWriter(&body)
+	qp.Write([]byte(bodyText))
+	qp.Close()
+
 	return []byte(fmt.Sprintf(
 		"Subject: %s\r\n"+
 			"From: %s\r\n"+
 			"To: %s\r\n"+
 			"MIME-Version: 1.0\r\n"+
 			"Content-Type: text/plain; charset=utf-8\r\n"+
+			"Content-Transfer-Encoding: quoted-printable\r\n"+
 			"\r\n"+
 			"%s",
-		subject,
+		mime.QEncoding.Encode("utf-8", subject),
 		a.cfg.SMTPFrom,
 		a.cfg.SMTPTo,
-		bodyText,
+		body.String(),
 	))
 }
 

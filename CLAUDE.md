@@ -29,7 +29,7 @@ internal/
   server/server.go               # HTTP server, routes, logging middleware
   store/store.go                 # SQLite abstraction (WAL mode)
   delivery/delivery.go           # delivery engine goroutine, rate-limit state machine
-  alert/alert.go                 # SMTP alerting on sustained failure
+  alert/alert.go                 # SMTP alerting on sustained failure and on rejected messages
   metrics/metrics.go             # Prometheus metrics registration
 ```
 
@@ -64,7 +64,7 @@ Two states in `delivery/delivery.go`:
 
 State transitions are logged as `Warn`. Transient failures (5xx, 408, network errors) and 429s are retried forever.
 
-Permanent failures — any other `4xx` (400 invalid payload, 401/403/404 bad or deleted webhook, 413) — mark the message `rejected` (`store.MarkRejected`) instead of retrying, so one bad message can't block the queue head forever. Rejections don't change health state or trigger the outage alert. Rejected rows are kept (never silently dropped), excluded from `queue_depth`, and carry Discord's response body (first 1 KiB) in `last_error`.
+Permanent failures — any other `4xx` (400 invalid payload, 401/403/404 bad or deleted webhook, 413) — mark the message `rejected` (`store.MarkRejected`) instead of retrying, so one bad message can't block the queue head forever. Rejections don't change health state or trigger the outage alert; instead each one calls `alerter.NotifyRejected`, which sends a rejection email (async, throttled to one per webhook per hour, includes the JSON payload up to 64 KiB). Rejected rows are kept (never silently dropped), excluded from `queue_depth`, and carry Discord's response body (first 1 KiB) in `last_error`.
 
 ## Message statuses
 
@@ -113,7 +113,9 @@ Handler-level logs (e.g., `message enqueued`) appear between these two lines in 
 | `FAILURE_ALERT_AFTER_MINUTES` | `15` | Minutes of sustained failure before first alert; range 1–1440 |
 | `ALERT_HOST_LABEL` | system hostname | Appears in alert email subjects |
 
-Alert repeat interval is hardcoded at 24 hours and is not configurable.
+Alert repeat interval is hardcoded at 24 hours and is not configurable. The rejection email throttle (1 hour per webhook) is also hardcoded.
+
+Email bodies are quoted-printable encoded (payloads can exceed SMTP's 998-char line limit) and subjects have CR/LF stripped (webhook IDs come from the request path and are sender-controlled).
 
 ## Deployment
 

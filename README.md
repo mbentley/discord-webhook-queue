@@ -100,6 +100,8 @@ All configuration is via environment variables. All are optional.
 
 Email alerts fire after 15 minutes of sustained delivery failure, then every 24 hours if the failure continues. The alert resets when delivery recovers.
 
+A separate email is sent immediately when Discord permanently rejects a message (see [How it works](#how-it-works)). It includes Discord's error and the rejected JSON payload (up to 64 KiB) so the message content isn't lost; multipart payloads are described but not attached. To avoid flooding your inbox when a webhook is deleted, rejection emails are limited to one per webhook per hour; rejections in between are counted and reported in the next email.
+
 ### Docker Compose example
 
 Create and chown the data directory before starting:
