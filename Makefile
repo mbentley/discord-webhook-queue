@@ -24,15 +24,15 @@ mod-update:
 
 # Build for local dev/test — native build on ARM Mac, produces linux/arm64.
 build-dev:
-	docker build -t $(IMAGE):dev .
+	docker build --pull -t $(IMAGE):dev .
 
 # Build for production deployment (cross-compile to linux/amd64).
 build-prod:
-	docker buildx build --platform linux/amd64 -t $(IMAGE):latest --load .
+	docker buildx build --pull --platform linux/amd64 -t $(IMAGE):latest --load .
 
 # Primary dev workflow: native build (arm64 on ARM Mac) and run.
 run:
-	docker build -t $(IMAGE):dev .
+	docker build --pull -t $(IMAGE):dev .
 	docker volume create $(IMAGE)-data
 	docker run --rm -v $(IMAGE)-data:/data --user root --entrypoint chown $(IMAGE):dev 523:523 /data
 	docker run --rm \
