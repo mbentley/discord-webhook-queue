@@ -42,10 +42,16 @@ func main() {
 		slog.Warn("reset in_flight messages to pending after unclean shutdown", "count", reset)
 	}
 
-	m := metrics.New(func() float64 {
-		n, _ := s.QueueDepth()
-		return float64(n)
-	})
+	m := metrics.New(
+		func() float64 {
+			n, _ := s.QueueDepth()
+			return float64(n)
+		},
+		func() float64 {
+			n, _ := s.RejectedCount()
+			return float64(n)
+		},
+	)
 
 	a := alert.New(cfg)
 	e := delivery.New(s, cfg, m, a)

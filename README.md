@@ -20,6 +20,10 @@ No changes to your senders are required beyond swapping the hostname. The daemon
 
 Messages are stored in an embedded SQLite database and survive daemon restarts. Delivery is fast when Discord is healthy. If Discord becomes unreachable, the daemon switches to probe mode — sending one message at a time until delivery succeeds — then resumes normal operation.
 
+Query parameters on the webhook URL (e.g. `?thread_id=123` to post into a thread) are stored with the message and forwarded to Discord unchanged.
+
+If Discord permanently refuses a specific message with a `4xx` response (for example `400 Bad Request` for content over 2000 characters, or `404` for a deleted webhook), the message is marked `rejected` instead of being retried forever, so it can't block the rest of the queue. Rejected messages stay in the database, are listed by `GET /queue` with Discord's error in `last_error`, and can be removed with `DELETE /queue/{id}`. `429` (rate limited) and `408` responses, `5xx` errors and network failures are still retried indefinitely.
+
 ## Quick start
 
 The image runs as UID/GID `523:523` by default. Before starting the container, create the data directory on the host and set ownership to match:
@@ -128,12 +132,12 @@ services:
 |---|---|
 | `GET /` | Info page listing available endpoints. |
 | `POST /webhooks/{id}/{token}` | Enqueue a Discord webhook message. Accepts `application/json` and `multipart/form-data`. Returns 204. |
-| `GET /status` | Returns daemon state, queue depth, and last failure time as JSON. Always 200. |
-| `GET /queue` | Returns all queued messages as a JSON array. Webhook tokens and payloads are omitted. Empty queue returns `[]`. |
+| `GET /status` | Returns daemon state, queue depth, rejected message count, and last failure time as JSON. Always 200. |
+| `GET /queue` | Returns all queued and rejected messages as a JSON array. Webhook tokens and payloads are omitted. Empty queue returns `[]`. |
 | `GET /metrics` | Prometheus metrics. Scrape with Telegraf `inputs.prometheus` or any compatible collector. |
 | `POST /alert/test` | Send a test alert email to verify SMTP configuration. Returns 200 on success, 503 if SMTP is not configured. |
 | `DELETE /queue/{id}` | Remove a specific queued message by ID. Returns 204 on success, 404 if not found or currently in_flight. |
-| `DELETE /queue` | Remove all queued messages that are not currently in_flight. Returns `{"deleted": N}`. |
+| `DELETE /queue` | Remove all queued and rejected messages that are not currently in_flight. Returns `{"deleted": N}`. |
 
 ### Queue response
 
@@ -144,9 +148,10 @@ services:
 | `id` | Message ID — use this with `DELETE /queue/{id}` |
 | `received_at` | When the message was enqueued |
 | `webhook_id` | The Discord channel identifier from the webhook URL |
-| `status` | `pending` or `in_flight` |
+| `query` | Query string forwarded to Discord, e.g. `thread_id=123` (omitted if none) |
+| `status` | `pending`, `in_flight`, or `rejected` (Discord permanently refused it; not retried) |
 | `retry_count` | Number of failed delivery attempts so far |
-| `last_error` | Error from the most recent attempt (omitted if never attempted) |
+| `last_error` | Error from the most recent attempt, including Discord's response body when there is one (omitted if never attempted) |
 | `last_attempt` | Timestamp of the most recent attempt (omitted if never attempted) |
 
 Webhook tokens and message payloads are never included in this response.
@@ -157,19 +162,22 @@ Webhook tokens and message payloads are never included in this response.
 {
   "state": "healthy",
   "queue_depth": 0,
+  "rejected_count": 0,
   "last_failure_at": null
 }
 ```
 
-`state` is either `healthy` (normal delivery) or `probing` (Discord unreachable, sending one message at a time).
+`state` is either `healthy` (normal delivery) or `probing` (Discord unreachable, sending one message at a time). `queue_depth` counts messages awaiting delivery; `rejected_count` counts stored messages Discord permanently rejected.
 
 ### Metrics
 
 | Metric | Type | Description |
 |---|---|---|
-| `discord_queue_depth` | gauge | Messages currently waiting in the queue |
+| `discord_queue_depth` | gauge | Messages currently waiting in the queue (excludes rejected) |
+| `discord_queue_rejected` | gauge | Rejected messages currently stored |
 | `discord_queue_messages_sent_total` | counter | Messages successfully delivered |
-| `discord_queue_messages_failed_total` | counter | Failed delivery attempts |
+| `discord_queue_messages_failed_total` | counter | Failed delivery attempts (transient; will be retried) |
+| `discord_queue_messages_rejected_total` | counter | Messages permanently rejected by Discord (`4xx`); not retried |
 | `discord_queue_retry_total` | counter | Total retries including rate-limit retries |
 | `discord_queue_healthy` | gauge | `1` = healthy, `0` = probing |
 

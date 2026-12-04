@@ -46,13 +46,13 @@ Startup sequence in `main.go`:
 | Method | Path | Auth-gated | Description |
 |--------|------|------------|-------------|
 | `GET` | `/` | No | Plain-text endpoint listing |
-| `POST` | `/webhooks/{id}/{token}` | **Never** | Ingest — accepts `application/json` and `multipart/form-data` |
-| `GET` | `/status` | Optional | JSON: state, queue_depth, last_failure_at |
-| `GET` | `/queue` | Optional | JSON array of queued messages; token and payload omitted; empty queue returns `[]` |
+| `POST` | `/webhooks/{id}/{token}` | **Never** | Ingest — accepts `application/json` and `multipart/form-data`; query string is stored and forwarded to Discord |
+| `GET` | `/status` | Optional | JSON: state, queue_depth, rejected_count, last_failure_at |
+| `GET` | `/queue` | Optional | JSON array of queued + rejected messages; token and payload omitted; empty queue returns `[]` |
 | `GET` | `/metrics` | Optional | Prometheus exposition format |
 | `POST` | `/alert/test` | Optional | Send a test SMTP alert |
 | `DELETE` | `/queue/{id}` | Optional | Remove a specific message by ID; `404` if not found or in_flight |
-| `DELETE` | `/queue` | Optional | Remove all non-in_flight messages; returns `{"deleted": N}` |
+| `DELETE` | `/queue` | Optional | Remove all non-in_flight messages (including rejected); returns `{"deleted": N}` |
 
 Auth is a static token in a configurable header (`X-Auth-Token` by default). The ingest endpoint is **never** auth-gated — senders like `discord.sh` and Grafana cannot inject custom headers.
 
@@ -62,7 +62,13 @@ Two states in `delivery/delivery.go`:
 - **healthy**: deliver messages at full speed, honour `X-RateLimit-*` and `Retry-After` headers
 - **probing**: send one message at a time; return to healthy on first success
 
-State transitions are logged as `Warn`. The engine retries forever — messages are never dropped.
+State transitions are logged as `Warn`. Transient failures (5xx, 408, network errors) and 429s are retried forever.
+
+Permanent failures — any other `4xx` (400 invalid payload, 401/403/404 bad or deleted webhook, 413) — mark the message `rejected` (`store.MarkRejected`) instead of retrying, so one bad message can't block the queue head forever. Rejections don't change health state or trigger the outage alert. Rejected rows are kept (never silently dropped), excluded from `queue_depth`, and carry Discord's response body (first 1 KiB) in `last_error`.
+
+## Message statuses
+
+`pending` → `in_flight` → deleted on success, back to `pending` on transient failure, or `rejected` (terminal; kept for inspection until deleted via the API).
 
 ## HTTP request logging
 

@@ -3,11 +3,13 @@ package delivery
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,8 +31,12 @@ type resultKind int
 const (
 	kindSuccess resultKind = iota
 	kindRateLimited
-	kindError
+	kindError    // transient failure: retry after RETRY_INTERVAL, enter probing
+	kindRejected // permanent failure: Discord refused this specific message; never retry
 )
+
+// maxErrorBodyBytes caps how much of a Discord error response body is kept in last_error.
+const maxErrorBodyBytes = 1024
 
 type sendResult struct {
 	kind        resultKind
@@ -154,6 +160,21 @@ func (e *Engine) Run(ctx context.Context) {
 			sleepCtx(ctx, result.retryAfter)
 			// Don't change health state — rate limits are normal Discord behaviour.
 
+		case kindRejected:
+			// Discord is reachable but refuses this specific message (bad payload,
+			// deleted webhook, etc). Retrying would block the queue forever, so park
+			// it as rejected and move on. Health state is deliberately unchanged.
+			if err := e.store.MarkRejected(msg.ID, result.err.Error()); err != nil {
+				slog.Error("failed to mark message rejected", "id", msg.ID, "err", err)
+			}
+			e.metrics.MessagesRejected.Inc()
+			slog.Error("message rejected by Discord, will not retry",
+				"id", msg.ID,
+				"webhook_id", msg.WebhookID,
+				"err", result.err,
+				"attempt", msg.RetryCount+1,
+			)
+
 		case kindError:
 			if err := e.store.MarkFailed(msg.ID, result.err.Error()); err != nil {
 				slog.Error("failed to mark message failed", "id", msg.ID, "err", err)
@@ -203,6 +224,10 @@ func (e *Engine) transitionToProbing() {
 
 func (e *Engine) sendToDiscord(ctx context.Context, msg *store.Message) sendResult {
 	url := fmt.Sprintf("https://discord.com/api/webhooks/%s/%s", msg.WebhookID, msg.WebhookToken)
+	if msg.Query != "" {
+		// Forward sender-supplied query params (thread_id, wait, with_components).
+		url += "?" + msg.Query
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(msg.Payload))
 	if err != nil {
@@ -220,6 +245,9 @@ func (e *Engine) sendToDiscord(ctx context.Context, msg *store.Message) sendResu
 		return sendResult{kind: kindError, err: fmt.Errorf("http send: %w", err)}
 	}
 	defer resp.Body.Close()
+	// Keep the start of the body: on errors Discord explains what was wrong with
+	// the request (e.g. {"code":50035,"message":"Invalid Form Body",...}).
+	bodySnippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 	io.Copy(io.Discard, resp.Body)
 
 	if resp.StatusCode == http.StatusTooManyRequests {
@@ -236,10 +264,25 @@ func (e *Engine) sendToDiscord(ctx context.Context, msg *store.Message) sendResu
 		}
 	}
 
-	return sendResult{
-		kind: kindError,
-		err:  fmt.Errorf("discord returned HTTP %d", resp.StatusCode),
+	errMsg := fmt.Sprintf("discord returned HTTP %d", resp.StatusCode)
+	if b := strings.TrimSpace(string(bodySnippet)); b != "" {
+		errMsg += ": " + b
 	}
+
+	if isPermanentStatus(resp.StatusCode) {
+		return sendResult{kind: kindRejected, err: errors.New(errMsg)}
+	}
+	return sendResult{kind: kindError, err: errors.New(errMsg)}
+}
+
+// isPermanentStatus reports whether a non-2xx, non-429 status means Discord will
+// never accept this message as sent (4xx client errors such as 400 Bad Request,
+// 401/403 bad token, 404 deleted webhook, 413 too large). 408 Request Timeout is
+// treated as transient. 5xx and network errors are transient.
+func isPermanentStatus(code int) bool {
+	return code >= 400 && code < 500 &&
+		code != http.StatusRequestTimeout &&
+		code != http.StatusTooManyRequests
 }
 
 // parseRetryAfter reads the Retry-After header from a 429 response.

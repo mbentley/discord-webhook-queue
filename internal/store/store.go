@@ -18,6 +18,7 @@ type Message struct {
 	WebhookID    string
 	WebhookToken string
 	ContentType  string
+	Query        string // raw query string from the ingest URL (e.g. "thread_id=123"), forwarded to Discord
 	Payload      []byte
 	RetryCount   int
 	LastError    string
@@ -90,6 +91,45 @@ func (s *Store) init() error {
 	if err != nil {
 		return fmt.Errorf("create schema: %w", err)
 	}
+
+	// Migrations for databases created by older versions.
+	if err := s.addColumnIfMissing("messages", "query", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// addColumnIfMissing adds a column to an existing table if it is not already present.
+func (s *Store) addColumnIfMissing(table, column, definition string) error {
+	rows, err := s.db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return fmt.Errorf("table_info %s: %w", table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			ctype     string
+			notnull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk); err != nil {
+			return fmt.Errorf("scan table_info %s: %w", table, err)
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("table_info %s: %w", table, err)
+	}
+	rows.Close()
+
+	if _, err := s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition)); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", table, column, err)
+	}
 	return nil
 }
 
@@ -105,10 +145,11 @@ func (s *Store) ResetInFlight() (int64, error) {
 }
 
 // Enqueue adds a new message to the queue and returns its ID.
-func (s *Store) Enqueue(webhookID, webhookToken, contentType string, payload []byte) (int64, error) {
+// query is the raw query string from the ingest URL, forwarded verbatim to Discord.
+func (s *Store) Enqueue(webhookID, webhookToken, contentType, query string, payload []byte) (int64, error) {
 	res, err := s.db.Exec(
-		`INSERT INTO messages (webhook_id, webhook_token, content_type, payload) VALUES (?, ?, ?, ?)`,
-		webhookID, webhookToken, contentType, payload,
+		`INSERT INTO messages (webhook_id, webhook_token, content_type, query, payload) VALUES (?, ?, ?, ?, ?)`,
+		webhookID, webhookToken, contentType, query, payload,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("enqueue: %w", err)
@@ -120,7 +161,7 @@ func (s *Store) Enqueue(webhookID, webhookToken, contentType string, payload []b
 // NextPending returns the oldest pending message, or nil if the queue is empty.
 func (s *Store) NextPending() (*Message, error) {
 	row := s.db.QueryRow(`
-		SELECT id, received_at, webhook_id, webhook_token, content_type, payload,
+		SELECT id, received_at, webhook_id, webhook_token, content_type, query, payload,
 		       retry_count, COALESCE(last_error, ''), last_attempt
 		FROM messages
 		WHERE status = 'pending'
@@ -132,7 +173,7 @@ func (s *Store) NextPending() (*Message, error) {
 	var lastAttempt sql.NullTime
 	err := row.Scan(
 		&m.ID, &m.ReceivedAt, &m.WebhookID, &m.WebhookToken,
-		&m.ContentType, &m.Payload,
+		&m.ContentType, &m.Query, &m.Payload,
 		&m.RetryCount, &m.LastError, &lastAttempt,
 	)
 	if err == sql.ErrNoRows {
@@ -166,6 +207,18 @@ func (s *Store) MarkFailed(id int64, errMsg string) error {
 	return err
 }
 
+// MarkRejected moves a message to the terminal 'rejected' status after Discord
+// permanently refused it (e.g. HTTP 400 for an invalid payload, 404 for a deleted
+// webhook). The row is kept for inspection and is no longer retried or counted
+// in the queue depth.
+func (s *Store) MarkRejected(id int64, errMsg string) error {
+	_, err := s.db.Exec(
+		`UPDATE messages SET status = 'rejected', retry_count = retry_count + 1, last_error = ? WHERE id = ?`,
+		errMsg, id,
+	)
+	return err
+}
+
 // MarkSent deletes a successfully delivered message from the queue.
 func (s *Store) MarkSent(id int64) error {
 	_, err := s.db.Exec(`DELETE FROM messages WHERE id = ?`, id)
@@ -178,6 +231,7 @@ type QueueItem struct {
 	ID          int64      `json:"id"`
 	ReceivedAt  time.Time  `json:"received_at"`
 	WebhookID   string     `json:"webhook_id"`
+	Query       string     `json:"query,omitempty"`
 	Status      string     `json:"status"`
 	RetryCount  int        `json:"retry_count"`
 	LastError   string     `json:"last_error,omitempty"`
@@ -187,7 +241,7 @@ type QueueItem struct {
 // ListQueue returns all messages currently in the queue, ordered oldest first.
 func (s *Store) ListQueue() ([]QueueItem, error) {
 	rows, err := s.db.Query(`
-		SELECT id, received_at, webhook_id, status,
+		SELECT id, received_at, webhook_id, query, status,
 		       retry_count, COALESCE(last_error, ''), last_attempt
 		FROM messages
 		ORDER BY received_at ASC
@@ -202,7 +256,7 @@ func (s *Store) ListQueue() ([]QueueItem, error) {
 		var item QueueItem
 		var lastAttempt sql.NullTime
 		if err := rows.Scan(
-			&item.ID, &item.ReceivedAt, &item.WebhookID, &item.Status,
+			&item.ID, &item.ReceivedAt, &item.WebhookID, &item.Query, &item.Status,
 			&item.RetryCount, &item.LastError, &lastAttempt,
 		); err != nil {
 			return nil, fmt.Errorf("scan queue item: %w", err)
@@ -240,10 +294,19 @@ func (s *Store) DeleteAllPending(ctx context.Context) (int64, error) {
 	return n, nil
 }
 
-// QueueDepth returns the total number of messages not yet delivered.
+// QueueDepth returns the number of messages still awaiting delivery
+// (pending or in_flight). Rejected messages are not counted.
 func (s *Store) QueueDepth() (int, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&n)
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE status != 'rejected'`).Scan(&n)
+	return n, err
+}
+
+// RejectedCount returns the number of messages Discord permanently rejected
+// that are still stored for inspection.
+func (s *Store) RejectedCount() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE status = 'rejected'`).Scan(&n)
 	return n, err
 }
 

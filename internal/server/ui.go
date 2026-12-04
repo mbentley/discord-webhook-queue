@@ -86,7 +86,7 @@ a.subtle { font-size: 0.8rem; color: #3b82f6; }
 
 <div class="card">
   <div class="card-header"><span class="method get">GET</span><span class="path">/status</span></div>
-  <p class="desc">Current daemon state, queue depth, and last failure time.</p>
+  <p class="desc">Current daemon state, queue depth, rejected message count, and last failure time.</p>
   <div class="controls">
     <button onclick="call('GET','/status','r-status')">Fetch</button>
     <span id="r-status-badge" class="badge"></span>
@@ -96,7 +96,7 @@ a.subtle { font-size: 0.8rem; color: #3b82f6; }
 
 <div class="card">
   <div class="card-header"><span class="method get">GET</span><span class="path">/queue</span></div>
-  <p class="desc">List all queued messages. Webhook tokens and payloads are not included.</p>
+  <p class="desc">List all queued messages, including ones Discord permanently rejected (<code>status: rejected</code>). Webhook tokens and payloads are not included.</p>
   <div class="controls">
     <button onclick="call('GET','/queue','r-queue')">Fetch</button>
     <span id="r-queue-badge" class="badge"></span>
@@ -138,7 +138,7 @@ a.subtle { font-size: 0.8rem; color: #3b82f6; }
 
 <div class="card">
   <div class="card-header"><span class="method delete">DELETE</span><span class="path">/queue</span></div>
-  <p class="desc">Remove all queued messages that are not currently being sent to Discord.</p>
+  <p class="desc">Remove all queued and rejected messages that are not currently being sent to Discord.</p>
   <div class="controls">
     <button class="danger" onclick="clearAll()">Clear Queue</button>
     <span id="r-clear-badge" class="badge"></span>

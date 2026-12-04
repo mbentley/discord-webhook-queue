@@ -223,19 +223,27 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		contentType = "application/json"
 	}
 
-	id, err := s.store.Enqueue(webhookID, webhookToken, contentType, body)
+	// Preserve the query string (thread_id, wait, with_components) so it can be
+	// forwarded to Discord unchanged.
+	query := r.URL.RawQuery
+
+	id, err := s.store.Enqueue(webhookID, webhookToken, contentType, query, body)
 	if err != nil {
 		slog.Error("failed to enqueue message", "err", err)
 		http.Error(w, `{"error":"failed to enqueue"}`, http.StatusInternalServerError)
 		return
 	}
 
-	slog.Info("message enqueued",
+	logAttrs := []any{
 		"id", id,
 		"webhook_id", webhookID,
 		"content_type", contentType,
 		"bytes", len(body),
-	)
+	}
+	if query != "" {
+		logAttrs = append(logAttrs, "query", query)
+	}
+	slog.Info("message enqueued", logAttrs...)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -243,6 +251,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 type statusResponse struct {
 	State         string     `json:"state"`
 	QueueDepth    int        `json:"queue_depth"`
+	RejectedCount int        `json:"rejected_count"`
 	LastFailureAt *time.Time `json:"last_failure_at"`
 }
 
@@ -349,9 +358,16 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		depth = -1
 	}
 
+	rejected, err := s.store.RejectedCount()
+	if err != nil {
+		slog.Error("failed to get rejected count for status", "err", err)
+		rejected = -1
+	}
+
 	resp := statusResponse{
 		State:         engineStatus.State,
 		QueueDepth:    depth,
+		RejectedCount: rejected,
 		LastFailureAt: engineStatus.LastFailureAt,
 	}
 
