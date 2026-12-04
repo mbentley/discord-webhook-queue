@@ -134,6 +134,9 @@ func (e *Engine) Run(ctx context.Context) {
 			}
 			e.metrics.MessagesSent.Inc()
 			attrs := []any{"id", msg.ID, "webhook_id", msg.WebhookID, "retry_count", msg.RetryCount}
+			if msg.Method != "" && msg.Method != http.MethodPost {
+				attrs = append(attrs, "method", msg.Method)
+			}
 			if msg.Parts > 1 {
 				attrs = append(attrs, "part", fmt.Sprintf("%d/%d", msg.Part, msg.Parts))
 			}
@@ -177,6 +180,7 @@ func (e *Engine) Run(ctx context.Context) {
 			rejectedCount, _ := e.store.RejectedCount()
 			e.alerter.NotifyRejected(alert.Rejection{
 				MessageID:     msg.ID,
+				Method:        msg.Method,
 				WebhookID:     msg.WebhookID,
 				ReceivedAt:    msg.ReceivedAt,
 				ContentType:   msg.ContentType,
@@ -262,7 +266,11 @@ func (e *Engine) send(ctx context.Context, msg *store.Message) sendResult {
 		url += "?" + msg.Query
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(msg.Payload))
+	method := msg.Method
+	if method == "" {
+		method = http.MethodPost
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(msg.Payload))
 	if err != nil {
 		return sendResult{kind: kindError, err: fmt.Errorf("build request: %w", err)}
 	}

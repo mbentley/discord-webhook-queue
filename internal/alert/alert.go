@@ -52,6 +52,7 @@ const (
 // Rejection describes a message Discord permanently refused.
 type Rejection struct {
 	MessageID     int64
+	Method        string // POST (send message) or PATCH (modify webhook)
 	WebhookID     string
 	ReceivedAt    time.Time
 	ContentType   string
@@ -218,6 +219,9 @@ func (a *Alerter) rejectionMessage(r Rejection, suppressed int) []byte {
 	b.WriteString("It will NOT be retried. It is kept in the queue with status \"rejected\".\r\n\r\n")
 	fmt.Fprintf(&b, "Message ID       : %d\r\n", r.MessageID)
 	fmt.Fprintf(&b, "Webhook ID       : %s\r\n", r.WebhookID)
+	if r.Method != "" && r.Method != "POST" {
+		fmt.Fprintf(&b, "Request          : %s (modify webhook settings, not a chat message)\r\n", r.Method)
+	}
 	if r.Parts > 1 {
 		fmt.Fprintf(&b, "Part             : %d of %d (an oversized message was split; the other parts are delivered independently)\r\n", r.Part, r.Parts)
 	}

@@ -49,6 +49,7 @@ Startup sequence in `main.go`:
 |--------|------|------------|-------------|
 | `GET` | `/` | No | Plain-text endpoint listing |
 | `POST` | `/webhooks/{id}/{token}` | **Never** | Ingest — accepts `application/json` and `multipart/form-data`; query string is stored and forwarded to Discord |
+| `PATCH` | `/webhooks/{id}/{token}` | **Never** | Ingest a modify-webhook request (name/avatar, e.g. `discord.sh --modify`); queued in the same FIFO, replayed as PATCH, never split |
 | `GET` | `/status` | Optional | JSON: state, queue_depth, rejected_count, last_failure_at |
 | `GET` | `/queue` | Optional | JSON array of queued + rejected messages; token and payload omitted; empty queue returns `[]` |
 | `GET` | `/metrics` | Optional | Prometheus exposition format |

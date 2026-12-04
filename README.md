@@ -34,6 +34,8 @@ Messages using `thread_name` (each part would create a separate forum thread) or
 
 ### Rejected messages
 
+Editing or deleting already-sent messages (`/webhooks/{id}/{token}/messages/{message_id}`) is not supported: it needs the message ID Discord returns on delivery, and the daemon replies to senders before delivery happens.
+
 Query parameters on the webhook URL (e.g. `?thread_id=123` to post into a thread) are stored with the message and forwarded to Discord unchanged.
 
 If Discord permanently refuses a specific message with a `4xx` response (for example `400 Bad Request` for content over 2000 characters, or `404` for a deleted webhook), the message is marked `rejected` instead of being retried forever, so it can't block the rest of the queue. Rejected messages stay in the database, are listed by `GET /queue` with Discord's error in `last_error`, and can be removed with `DELETE /queue/{id}`. `429` (rate limited) and `408` responses, `5xx` errors and network failures are still retried indefinitely.
@@ -149,6 +151,7 @@ services:
 |---|---|
 | `GET /` | Info page listing available endpoints. |
 | `POST /webhooks/{id}/{token}` | Enqueue a Discord webhook message. Accepts `application/json` and `multipart/form-data`. Returns 204. |
+| `PATCH /webhooks/{id}/{token}` | Enqueue a change to the webhook's default name/avatar (e.g. `discord.sh --modify`). Queued in order with messages, so a rename takes effect before later messages. Returns 204. |
 | `GET /status` | Returns daemon state, queue depth, rejected message count, and last failure time as JSON. Always 200. |
 | `GET /queue` | Returns all queued and rejected messages as a JSON array. Webhook tokens and payloads are omitted. Empty queue returns `[]`. |
 | `GET /metrics` | Prometheus metrics. Scrape with Telegraf `inputs.prometheus` or any compatible collector. |
@@ -165,6 +168,7 @@ services:
 | `id` | Message ID — use this with `DELETE /queue/{id}` |
 | `received_at` | When the message was enqueued |
 | `webhook_id` | The Discord channel identifier from the webhook URL |
+| `method` | `POST` (send a message) or `PATCH` (modify the webhook) |
 | `query` | Query string forwarded to Discord, e.g. `thread_id=123` (omitted if none) |
 | `part`, `parts` | Position of this row within a split message, e.g. `2` of `3` (omitted if the message wasn't split) |
 | `status` | `pending`, `in_flight`, or `rejected` (Discord permanently refused it; not retried) |

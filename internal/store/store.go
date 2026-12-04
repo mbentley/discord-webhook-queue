@@ -17,6 +17,7 @@ type Message struct {
 	ReceivedAt   time.Time
 	WebhookID    string
 	WebhookToken string
+	Method       string // HTTP method to replay: POST (execute webhook) or PATCH (modify webhook)
 	ContentType  string
 	Query        string // raw query string from the ingest URL (e.g. "thread_id=123"), forwarded to Discord
 	Payload      []byte
@@ -99,6 +100,9 @@ func (s *Store) init() error {
 	if err := s.addColumnIfMissing("messages", "query", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := s.addColumnIfMissing("messages", "method", "TEXT NOT NULL DEFAULT 'POST'"); err != nil {
+		return err
+	}
 	if err := s.addColumnIfMissing("messages", "part", "INTEGER NOT NULL DEFAULT 1"); err != nil {
 		return err
 	}
@@ -159,11 +163,12 @@ type Payload struct {
 	Body        []byte
 }
 
-// Enqueue adds a message to the queue and returns the IDs of its rows. A
+// Enqueue adds a request to the queue and returns the IDs of its rows. A
 // message split into several payloads is stored atomically as consecutive
-// rows, which are delivered in order. query is the raw query string from the
-// ingest URL, forwarded verbatim to Discord with every payload.
-func (s *Store) Enqueue(webhookID, webhookToken, query string, payloads []Payload) ([]int64, error) {
+// rows, which are delivered in order. method is the HTTP method to replay
+// (POST or PATCH); query is the raw query string from the ingest URL,
+// forwarded verbatim to Discord with every payload.
+func (s *Store) Enqueue(method, webhookID, webhookToken, query string, payloads []Payload) ([]int64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, fmt.Errorf("enqueue: begin: %w", err)
@@ -173,9 +178,9 @@ func (s *Store) Enqueue(webhookID, webhookToken, query string, payloads []Payloa
 	ids := make([]int64, 0, len(payloads))
 	for i, p := range payloads {
 		res, err := tx.Exec(
-			`INSERT INTO messages (webhook_id, webhook_token, content_type, query, payload, part, parts)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			webhookID, webhookToken, p.ContentType, query, p.Body, i+1, len(payloads),
+			`INSERT INTO messages (method, webhook_id, webhook_token, content_type, query, payload, part, parts)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			method, webhookID, webhookToken, p.ContentType, query, p.Body, i+1, len(payloads),
 		)
 		if err != nil {
 			return nil, fmt.Errorf("enqueue: %w", err)
@@ -192,7 +197,7 @@ func (s *Store) Enqueue(webhookID, webhookToken, query string, payloads []Payloa
 // NextPending returns the oldest pending message, or nil if the queue is empty.
 func (s *Store) NextPending() (*Message, error) {
 	row := s.db.QueryRow(`
-		SELECT id, received_at, webhook_id, webhook_token, content_type, query, payload,
+		SELECT id, received_at, webhook_id, webhook_token, method, content_type, query, payload,
 		       part, parts, retry_count, COALESCE(last_error, ''), last_attempt
 		FROM messages
 		WHERE status = 'pending'
@@ -203,7 +208,7 @@ func (s *Store) NextPending() (*Message, error) {
 	var m Message
 	var lastAttempt sql.NullTime
 	err := row.Scan(
-		&m.ID, &m.ReceivedAt, &m.WebhookID, &m.WebhookToken,
+		&m.ID, &m.ReceivedAt, &m.WebhookID, &m.WebhookToken, &m.Method,
 		&m.ContentType, &m.Query, &m.Payload,
 		&m.Part, &m.Parts, &m.RetryCount, &m.LastError, &lastAttempt,
 	)
@@ -262,6 +267,7 @@ type QueueItem struct {
 	ID          int64      `json:"id"`
 	ReceivedAt  time.Time  `json:"received_at"`
 	WebhookID   string     `json:"webhook_id"`
+	Method      string     `json:"method"`
 	Query       string     `json:"query,omitempty"`
 	Part        int        `json:"part,omitempty"`  // only set for split messages
 	Parts       int        `json:"parts,omitempty"` // only set for split messages
@@ -274,7 +280,7 @@ type QueueItem struct {
 // ListQueue returns all messages currently in the queue, ordered oldest first.
 func (s *Store) ListQueue() ([]QueueItem, error) {
 	rows, err := s.db.Query(`
-		SELECT id, received_at, webhook_id, query, part, parts, status,
+		SELECT id, received_at, webhook_id, method, query, part, parts, status,
 		       retry_count, COALESCE(last_error, ''), last_attempt
 		FROM messages
 		ORDER BY id ASC
@@ -289,7 +295,7 @@ func (s *Store) ListQueue() ([]QueueItem, error) {
 		var item QueueItem
 		var lastAttempt sql.NullTime
 		if err := rows.Scan(
-			&item.ID, &item.ReceivedAt, &item.WebhookID, &item.Query, &item.Part, &item.Parts, &item.Status,
+			&item.ID, &item.ReceivedAt, &item.WebhookID, &item.Method, &item.Query, &item.Part, &item.Parts, &item.Status,
 			&item.RetryCount, &item.LastError, &lastAttempt,
 		); err != nil {
 			return nil, fmt.Errorf("scan queue item: %w", err)

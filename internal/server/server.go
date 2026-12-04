@@ -43,9 +43,12 @@ func New(cfg *config.Config, s *store.Store, e *delivery.Engine, a *alert.Alerte
 	mux.HandleFunc("GET /favicon.svg", srv.handleFavicon)
 	mux.HandleFunc("GET /favicon.ico", srv.handleFavicon)
 
-	// Ingest endpoint is NEVER auth-gated: senders (discord.sh, Grafana, etc.)
+	// Ingest endpoints are NEVER auth-gated: senders (discord.sh, Grafana, etc.)
 	// cannot inject custom headers, so requiring a token here would break them.
+	// POST executes the webhook (sends a message); PATCH modifies the webhook's
+	// default name/avatar (discord.sh --modify). Both are queued in order.
 	mux.HandleFunc("POST /webhooks/{id}/{token}", srv.handleIngest)
+	mux.HandleFunc("PATCH /webhooks/{id}/{token}", srv.handleIngest)
 
 	// Status, metrics, alert-test, and queue management endpoints honour the optional auth token.
 	if cfg.AuthToken != "" {
@@ -217,8 +220,9 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// handleIngest accepts a Discord webhook payload, stores it in the queue, and
-// returns 204 No Content — matching Discord's own webhook response behaviour.
+// handleIngest accepts a Discord webhook request (POST to send a message, PATCH
+// to modify the webhook), stores it in the queue, and returns 204 No Content.
+// Only POSTs are split: a PATCH carries webhook settings, not message text.
 func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	webhookID := r.PathValue("id")
 	webhookToken := r.PathValue("token")
@@ -242,11 +246,11 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.RawQuery
 
 	payloads := []store.Payload{{ContentType: contentType, Body: body}}
-	if s.cfg.SplitOversizedMessages {
+	if s.cfg.SplitOversizedMessages && r.Method == http.MethodPost {
 		payloads = splitPayload(webhookID, contentType, body)
 	}
 
-	ids, err := s.store.Enqueue(webhookID, webhookToken, query, payloads)
+	ids, err := s.store.Enqueue(r.Method, webhookID, webhookToken, query, payloads)
 	if err != nil {
 		slog.Error("failed to enqueue message", "err", err)
 		http.Error(w, `{"error":"failed to enqueue"}`, http.StatusInternalServerError)
@@ -258,6 +262,9 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		"webhook_id", webhookID,
 		"content_type", contentType,
 		"bytes", len(body),
+	}
+	if r.Method != http.MethodPost {
+		logAttrs = append(logAttrs, "method", r.Method)
 	}
 	if query != "" {
 		logAttrs = append(logAttrs, "query", query)

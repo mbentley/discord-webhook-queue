@@ -69,7 +69,7 @@ a.subtle { font-size: 0.8rem; color: #3b82f6; }
 
 <div class="card">
   <div class="card-header"><span class="method post">POST</span><span class="path">/webhooks/{id}/{token}</span></div>
-  <p class="desc">Enqueue a Discord webhook message. Accepts <code>application/json</code> and <code>multipart/form-data</code>. Returns 204 on success.</p>
+  <p class="desc">Enqueue a Discord webhook message. Accepts <code>application/json</code> and <code>multipart/form-data</code>. Returns 204 on success. <code>PATCH</code> to the same path (modify the webhook's name/avatar) is also queued.</p>
   <div class="controls">
     <input type="text" id="webhook-id" placeholder="webhook ID">
     <input type="text" id="webhook-token" placeholder="webhook token">
