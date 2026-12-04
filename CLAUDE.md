@@ -47,7 +47,8 @@ Startup sequence in `main.go`:
 
 | Method | Path | Auth-gated | Description |
 |--------|------|------------|-------------|
-| `GET` | `/` | No | Plain-text endpoint listing |
+| `GET` | `/` | No | HTML UI (`server/ui.go`) listing endpoints with buttons to call them |
+| `GET` | `/favicon.svg`, `/favicon.ico` | No | SVG favicon |
 | `POST` | `/webhooks/{id}/{token}` | **Never** | Ingest — accepts `application/json` and `multipart/form-data`; query string is stored and forwarded to Discord |
 | `PATCH` | `/webhooks/{id}/{token}` | **Never** | Ingest a modify-webhook request (name/avatar, e.g. `discord.sh --modify`); queued in the same FIFO, replayed as PATCH, never split |
 | `GET` | `/status` | Optional | JSON: state, queue_depth, rejected_count, last_failure_at |
@@ -57,7 +58,7 @@ Startup sequence in `main.go`:
 | `DELETE` | `/queue/{id}` | Optional | Remove a specific message by ID; `404` if not found or in_flight |
 | `DELETE` | `/queue` | Optional | Remove all non-in_flight messages (including rejected); returns `{"deleted": N}` |
 
-Auth is a static token in a configurable header (`X-Auth-Token` by default). The ingest endpoint is **never** auth-gated — senders like `discord.sh` and Grafana cannot inject custom headers.
+Auth is a static token in a configurable header (`X-Auth-Token` by default). The ingest endpoints (POST and PATCH) are **never** auth-gated — senders like `discord.sh` and Grafana cannot inject custom headers.
 
 ## Delivery state machine
 
@@ -140,4 +141,12 @@ Invariants — the tests in `internal/split` enforce these:
 
 ## Known gaps vs PLANNING.md
 
-- PLANNING.md describes healthy-mode concurrency ("messages may be processed with concurrency for throughput") — the delivery engine currently processes sequentially. Given the expected volume (dozens/day), this is not a problem in practice.
+PLANNING.md is the original design record; where it disagrees with the code, the code (and this file / README.md) wins. Differences:
+
+- **Concurrency:** PLANNING.md describes healthy-mode concurrency ("messages may be processed with concurrency for throughput") — the delivery engine processes sequentially. Given the expected volume (dozens/day), this is not a problem in practice.
+- **Retry forever:** permanent `4xx` failures are marked `rejected` (kept, emailed) instead of retried; only transient failures retry forever.
+- **Ordering:** delivery is `ORDER BY id`, not `received_at`.
+- **Schema:** there is no `sent` status (delivered rows are deleted); added columns `query`, `method`, `part`, `parts`.
+- **Auth:** "optional auth on all endpoints" — the ingest endpoints are never auth-gated.
+- **Alert threshold:** PLANNING.md says both "15 minutes, not configurable" and `FAILURE_ALERT_AFTER_MINUTES` default 30; the code uses `FAILURE_ALERT_AFTER_MINUTES` with default 15.
+- **Additions not in PLANNING.md:** oversized-message splitting, PATCH (modify webhook) support, query-string forwarding, rejection emails, token redaction, the HTML UI and the `/queue` endpoints.

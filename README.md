@@ -20,6 +20,10 @@ No changes to your senders are required beyond swapping the hostname. The daemon
 
 Messages are stored in an embedded SQLite database and survive daemon restarts. Delivery is fast when Discord is healthy. If Discord becomes unreachable, the daemon switches to probe mode — sending one message at a time until delivery succeeds — then resumes normal operation.
 
+Query parameters on the webhook URL (e.g. `?thread_id=123` to post into a thread) are stored with the message and forwarded to Discord unchanged.
+
+`PATCH` requests to the same URL (changing the webhook's default name or avatar, e.g. `discord.sh --modify`) are queued in order with messages, so a rename takes effect before any later messages. Editing or deleting already-sent messages (`/webhooks/{id}/{token}/messages/{message_id}`) is not supported: it needs the message ID Discord returns on delivery, and the daemon replies to senders before delivery happens.
+
 ### Oversized messages
 
 Discord rejects messages over its length limits (2000 characters of `content`; 10 embeds and 6000 embed characters per message; 4096 per embed description, 1024 per field value, and so on). Instead of letting those fail, the daemon splits them into several messages when they arrive, delivered in order, without dropping any text:
@@ -34,11 +38,7 @@ Messages using `thread_name` (each part would create a separate forum thread) or
 
 ### Rejected messages
 
-Editing or deleting already-sent messages (`/webhooks/{id}/{token}/messages/{message_id}`) is not supported: it needs the message ID Discord returns on delivery, and the daemon replies to senders before delivery happens.
-
-Query parameters on the webhook URL (e.g. `?thread_id=123` to post into a thread) are stored with the message and forwarded to Discord unchanged.
-
-If Discord permanently refuses a specific message with a `4xx` response (for example `400 Bad Request` for content over 2000 characters, or `404` for a deleted webhook), the message is marked `rejected` instead of being retried forever, so it can't block the rest of the queue. Rejected messages stay in the database, are listed by `GET /queue` with Discord's error in `last_error`, and can be removed with `DELETE /queue/{id}`. `429` (rate limited) and `408` responses, `5xx` errors and network failures are still retried indefinitely.
+If Discord permanently refuses a specific message with a `4xx` response (for example `400 Bad Request` for an invalid payload or a username containing "discord", or `404` for a deleted webhook), the message is marked `rejected` instead of being retried forever, so it can't block the rest of the queue. Rejected messages stay in the database, are listed by `GET /queue` with Discord's error in `last_error`, and can be removed with `DELETE /queue/{id}`. An email alert is sent for each rejection if SMTP is configured (see [Configuration](#configuration)). `429` (rate limited) and `408` responses, `5xx` errors and network failures are still retried indefinitely.
 
 ## Quick start
 
@@ -103,7 +103,7 @@ All configuration is via environment variables. All are optional.
 | `LISTEN_ADDR` | `:8080` | Address and port to listen on |
 | `DB_PATH` | `/data/queue.db` | Path to SQLite database file (must be on a persistent bind mount or volume) |
 | `RETRY_INTERVAL_SECONDS` | `30` | Seconds between delivery attempts in probe mode (min: 5, max: 300) |
-| `AUTH_TOKEN` | _(disabled)_ | Static token required on `/status` and `/metrics` requests |
+| `AUTH_TOKEN` | _(disabled)_ | Static token required on `/status`, `/queue`, `/metrics`, `/alert/test` and the `DELETE /queue` endpoints. The webhook ingest endpoints are never protected, since senders can't add custom headers |
 | `AUTH_HEADER` | `X-Auth-Token` | Header name checked for the auth token |
 | `SMTP_HOST` | _(disabled)_ | SMTP server hostname; leave unset to disable email alerts |
 | `SMTP_PORT` | `25` | SMTP server port |
@@ -112,12 +112,13 @@ All configuration is via environment variables. All are optional.
 | `SMTP_STARTTLS` | `false` | Enable STARTTLS (`true`/`false`) |
 | `SMTP_USERNAME` | _(none)_ | SMTP username (omit for unauthenticated relay) |
 | `SMTP_PASSWORD` | _(none)_ | SMTP password |
+| `FAILURE_ALERT_AFTER_MINUTES` | `15` | Minutes of sustained delivery failure before the first outage email (min: 1, max: 1440) |
 | `ALERT_HOST_LABEL` | system hostname | Identifier shown in alert email subjects |
 | `SPLIT_OVERSIZED_MESSAGES` | `true` | Split messages that exceed Discord's length limits into several messages; set to `false` to disable |
 
-Email alerts fire after 15 minutes of sustained delivery failure, then every 24 hours if the failure continues. The alert resets when delivery recovers.
+Outage email alerts fire after `FAILURE_ALERT_AFTER_MINUTES` (default 15) of sustained delivery failure, then every 24 hours if the failure continues. The alert resets when delivery recovers.
 
-A separate email is sent immediately when Discord permanently rejects a message (see [How it works](#how-it-works)). It includes Discord's error and the rejected JSON payload (up to 64 KiB) so the message content isn't lost; multipart payloads are described but not attached. To avoid flooding your inbox when a webhook is deleted, rejection emails are limited to one per webhook per hour; rejections in between are counted and reported in the next email.
+A separate email is sent immediately when Discord permanently rejects a message (see [How it works](#how-it-works)). It includes Discord's error and the rejected payload (up to 64 KiB) so the message content isn't lost: JSON is included in full, and for multipart uploads the text fields (such as `payload_json`) are included while files are listed by name and size but not attached. For a part of a split message, the email says which part (e.g. 2 of 3). To avoid flooding your inbox when a webhook is deleted, rejection emails are limited to one per webhook per hour; rejections in between are counted and reported in the next email.
 
 ### Docker Compose example
 
@@ -149,7 +150,7 @@ services:
 
 | Endpoint | Description |
 |---|---|
-| `GET /` | Info page listing available endpoints. |
+| `GET /` | Web UI listing the endpoints, with buttons to call each one. |
 | `POST /webhooks/{id}/{token}` | Enqueue a Discord webhook message. Accepts `application/json` and `multipart/form-data`. Returns 204. |
 | `PATCH /webhooks/{id}/{token}` | Enqueue a change to the webhook's default name/avatar (e.g. `discord.sh --modify`). Queued in order with messages, so a rename takes effect before later messages. Returns 204. |
 | `GET /status` | Returns daemon state, queue depth, rejected message count, and last failure time as JSON. Always 200. |
@@ -197,7 +198,7 @@ Webhook tokens and message payloads are never included in this response.
 |---|---|---|
 | `discord_queue_depth` | gauge | Messages currently waiting in the queue (excludes rejected) |
 | `discord_queue_rejected` | gauge | Rejected messages currently stored |
-| `discord_queue_messages_sent_total` | counter | Messages successfully delivered |
+| `discord_queue_messages_sent_total` | counter | Requests successfully delivered (each part of a split message and each `PATCH` counts once) |
 | `discord_queue_messages_failed_total` | counter | Failed delivery attempts (transient; will be retried) |
 | `discord_queue_messages_rejected_total` | counter | Messages permanently rejected by Discord (`4xx`); not retried |
 | `discord_queue_retry_total` | counter | Total retries including rate-limit retries |

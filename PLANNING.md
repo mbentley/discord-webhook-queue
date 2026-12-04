@@ -233,3 +233,15 @@ GET /metrics
 6. **Docker container** — multi-stage build, SQLite on a named volume
 7. **Prometheus metrics** — natural fit for Go; scraped by Telegraf into VictoriaMetrics
 8. **Environment variable configuration** — simple, container-friendly
+
+---
+
+## Changes since this design
+
+This document is the original design. The current behavior is documented in README.md (user-facing) and CLAUDE.md (implementation notes, including a full list of differences under "Known gaps vs PLANNING.md"). The main changes:
+
+- **Permanent failures are not retried.** A message Discord refuses with a `4xx` (other than `408`/`429`) — e.g. content over the length limit, or a deleted webhook — is marked `rejected`, kept in the database, and emailed, instead of blocking the queue forever. Transient failures still retry forever.
+- **Oversized messages are split** into several Discord-compliant messages at ingest, without dropping text.
+- **`PATCH /webhooks/{id}/{token}`** (modify webhook name/avatar) is queued alongside messages, and **query strings** (e.g. `thread_id`) are forwarded.
+- **Ordering** is by insertion `id` rather than `received_at`, and delivered messages are deleted rather than marked `sent`.
+- **The ingest endpoints are never auth-gated**; `FAILURE_ALERT_AFTER_MINUTES` is configurable with a default of 15.
