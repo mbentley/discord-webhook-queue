@@ -20,6 +20,20 @@ No changes to your senders are required beyond swapping the hostname. The daemon
 
 Messages are stored in an embedded SQLite database and survive daemon restarts. Delivery is fast when Discord is healthy. If Discord becomes unreachable, the daemon switches to probe mode — sending one message at a time until delivery succeeds — then resumes normal operation.
 
+### Oversized messages
+
+Discord rejects messages over its length limits (2000 characters of `content`; 10 embeds and 6000 embed characters per message; 4096 per embed description, 1024 per field value, and so on). Instead of letting those fail, the daemon splits them into several messages when they arrive, delivered in order, without dropping any text:
+
+- Long `content` is cut at paragraph, line, or word boundaries. A cut inside a ```` ``` ```` code block closes the block and reopens it (same language) in the next message.
+- Embeds, polls, and file attachments go with the last part. Embeds beyond 10 or 6000 characters per message continue in additional messages.
+- An embed with an over-long description, footer, field value, or too many fields continues in extra embeds (same color). Over-long titles and author names are shortened with `…` and repeated in full at the top of the description.
+- `username`, `avatar_url`, `tts`, `allowed_mentions` and `flags` are copied to every part, and query parameters apply to every part.
+- `multipart/form-data` uploads (e.g. Grafana images, `discord.sh --file`) have their `payload_json` split; the files go with the last part.
+
+Messages using `thread_name` (each part would create a separate forum thread) or Components V2 are never split. Lengths are counted the way Discord counts them: Unicode code points, ignoring surrounding whitespace. Set `SPLIT_OVERSIZED_MESSAGES=false` to disable splitting.
+
+### Rejected messages
+
 Query parameters on the webhook URL (e.g. `?thread_id=123` to post into a thread) are stored with the message and forwarded to Discord unchanged.
 
 If Discord permanently refuses a specific message with a `4xx` response (for example `400 Bad Request` for content over 2000 characters, or `404` for a deleted webhook), the message is marked `rejected` instead of being retried forever, so it can't block the rest of the queue. Rejected messages stay in the database, are listed by `GET /queue` with Discord's error in `last_error`, and can be removed with `DELETE /queue/{id}`. `429` (rate limited) and `408` responses, `5xx` errors and network failures are still retried indefinitely.
@@ -97,6 +111,7 @@ All configuration is via environment variables. All are optional.
 | `SMTP_USERNAME` | _(none)_ | SMTP username (omit for unauthenticated relay) |
 | `SMTP_PASSWORD` | _(none)_ | SMTP password |
 | `ALERT_HOST_LABEL` | system hostname | Identifier shown in alert email subjects |
+| `SPLIT_OVERSIZED_MESSAGES` | `true` | Split messages that exceed Discord's length limits into several messages; set to `false` to disable |
 
 Email alerts fire after 15 minutes of sustained delivery failure, then every 24 hours if the failure continues. The alert resets when delivery recovers.
 
@@ -151,6 +166,7 @@ services:
 | `received_at` | When the message was enqueued |
 | `webhook_id` | The Discord channel identifier from the webhook URL |
 | `query` | Query string forwarded to Discord, e.g. `thread_id=123` (omitted if none) |
+| `part`, `parts` | Position of this row within a split message, e.g. `2` of `3` (omitted if the message wasn't split) |
 | `status` | `pending`, `in_flight`, or `rejected` (Discord permanently refused it; not retried) |
 | `retry_count` | Number of failed delivery attempts so far |
 | `last_error` | Error from the most recent attempt, including Discord's response body when there is one (omitted if never attempted) |
@@ -220,6 +236,9 @@ Requires Docker with buildx. No local Go installation needed.
 ```bash
 # Generate go.sum (first time only)
 make mod-tidy
+
+# Run go vet and unit tests
+make test
 
 # Build and run locally (linux/arm64)
 make run

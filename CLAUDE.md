@@ -9,6 +9,7 @@ A Discord webhook queue daemon written in Go. It acts as a drop-in proxy: sender
 **Never run `go build`, `go test`, or raw `docker build` commands directly.** Always use the Makefile:
 
 ```bash
+make test        # go vet + unit tests in a golang container
 make build-dev   # local dev (linux/arm64 on ARM Mac)
 make build-prod  # production cross-compile (linux/amd64)
 make run         # build + run locally on port 8080 with a named volume
@@ -28,6 +29,7 @@ internal/
   config/config.go               # env var loading and validation
   server/server.go               # HTTP server, routes, logging middleware
   store/store.go                 # SQLite abstraction (WAL mode)
+  split/split.go                 # splits payloads over Discord's length limits (pure, no I/O)
   delivery/delivery.go           # delivery engine goroutine, rate-limit state machine
   alert/alert.go                 # SMTP alerting on sustained failure and on rejected messages
   metrics/metrics.go             # Prometheus metrics registration
@@ -112,6 +114,7 @@ Handler-level logs (e.g., `message enqueued`) appear between these two lines in 
 | `SMTP_PASSWORD` | _(none)_ | |
 | `FAILURE_ALERT_AFTER_MINUTES` | `15` | Minutes of sustained failure before first alert; range 1–1440 |
 | `ALERT_HOST_LABEL` | system hostname | Appears in alert email subjects |
+| `SPLIT_OVERSIZED_MESSAGES` | `true` | Anything but `false` enables splitting |
 
 Alert repeat interval is hardcoded at 24 hours and is not configurable. The rejection email throttle (1 hour per webhook) is also hardcoded.
 
@@ -124,6 +127,15 @@ Email bodies are quoted-printable encoded (payloads can exceed SMTP's 998-char l
 - When behind nginx: set `client_max_body_size 20m` (Grafana image attachments), `proxy_read_timeout 120s`
 - Production image: `mbentley/discord-webhook-queue` (linux/amd64)
 - No `HEALTHCHECK` in Dockerfile by design
+
+## Oversized message splitting
+
+`handleIngest` runs payloads through `split.Split` (via `splitPayload`, which recovers from panics and falls back to the original payload) and stores the result as consecutive rows with `part`/`parts` in one transaction. Delivery order is `ORDER BY id`, not `received_at` (which has 1-second resolution).
+
+Invariants — the tests in `internal/split` enforce these:
+- **Never lose text.** Over-long fields are continued, not truncated; truncated titles/author names are repeated in full in the description.
+- **Unchanged when unneeded.** Payloads within limits, unparseable payloads, `thread_name`, and IS_COMPONENTS_V2 are returned byte-for-byte.
+- Discord counts **Unicode code points after trimming surrounding whitespace** (verified live, for content and embeds).
 
 ## Known gaps vs PLANNING.md
 

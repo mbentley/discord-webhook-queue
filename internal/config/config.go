@@ -36,6 +36,10 @@ type Config struct {
 	SMTPPassword string
 
 	AlertHostLabel string
+
+	// SplitOversizedMessages splits payloads exceeding Discord's length limits
+	// into multiple messages at ingest time. Enabled unless set to "false".
+	SplitOversizedMessages bool
 }
 
 func Load() (*Config, error) {
@@ -54,6 +58,8 @@ func Load() (*Config, error) {
 		SMTPUsername:         os.Getenv("SMTP_USERNAME"),
 		SMTPPassword:         os.Getenv("SMTP_PASSWORD"),
 		AlertHostLabel:       getEnv("ALERT_HOST_LABEL", hostname()),
+
+		SplitOversizedMessages: os.Getenv("SPLIT_OVERSIZED_MESSAGES") != "false",
 	}
 
 	if v := os.Getenv("FAILURE_ALERT_AFTER_MINUTES"); v != "" {

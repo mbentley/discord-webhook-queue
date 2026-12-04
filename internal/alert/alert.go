@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"io"
 	"mime"
+	"mime/multipart"
 	"mime/quotedprintable"
 	"net"
 	"net/smtp"
@@ -55,6 +57,7 @@ type Rejection struct {
 	ContentType   string
 	Payload       []byte
 	Error         string
+	Part, Parts   int // position within a split message; Parts is 1 if not split
 	TotalRejected int // rejected messages currently stored, including this one
 }
 
@@ -215,6 +218,9 @@ func (a *Alerter) rejectionMessage(r Rejection, suppressed int) []byte {
 	b.WriteString("It will NOT be retried. It is kept in the queue with status \"rejected\".\r\n\r\n")
 	fmt.Fprintf(&b, "Message ID       : %d\r\n", r.MessageID)
 	fmt.Fprintf(&b, "Webhook ID       : %s\r\n", r.WebhookID)
+	if r.Parts > 1 {
+		fmt.Fprintf(&b, "Part             : %d of %d (an oversized message was split; the other parts are delivered independently)\r\n", r.Part, r.Parts)
+	}
 	fmt.Fprintf(&b, "Received at      : %s\r\n", r.ReceivedAt.UTC().Format(time.RFC3339))
 	fmt.Fprintf(&b, "Content type     : %s\r\n", r.ContentType)
 	fmt.Fprintf(&b, "Payload size     : %d bytes\r\n", len(r.Payload))
@@ -234,25 +240,60 @@ func (a *Alerter) rejectionMessage(r Rejection, suppressed int) []byte {
 	return a.buildMessage(subject, b.String())
 }
 
-// formatPayload renders a rejected payload for the email body: JSON is
-// pretty-printed (truncated at maxEmailPayloadBytes); multipart and other
-// binary-ish payloads are described rather than included.
+// formatPayload renders a rejected payload for the email body, truncated at
+// maxEmailPayloadBytes. JSON is pretty-printed. For multipart/form-data the
+// text fields (e.g. payload_json) are included and file parts are listed by
+// name and size. Other types are described rather than included.
 func formatPayload(contentType string, payload []byte) string {
-	mediaType, _, _ := mime.ParseMediaType(contentType)
-	if mediaType != "" && mediaType != "application/json" {
-		return fmt.Sprintf("(%s payload not included; retrieve message from the database if needed)", mediaType)
+	mediaType, params, _ := mime.ParseMediaType(contentType)
+	var out string
+	switch mediaType {
+	case "", "application/json":
+		out = prettyJSON(payload)
+	case "multipart/form-data":
+		out = formatMultipart(params["boundary"], payload)
+	default:
+		out = fmt.Sprintf("(%s payload not included; retrieve message from the database if needed)", mediaType)
 	}
+	if len(out) > maxEmailPayloadBytes {
+		return string(bytes.ToValidUTF8([]byte(out[:maxEmailPayloadBytes]), nil)) +
+			fmt.Sprintf("\r\n... (truncated; %d bytes total)", len(out))
+	}
+	return out
+}
 
+func prettyJSON(b []byte) string {
 	var out bytes.Buffer
-	if err := json.Indent(&out, payload, "", "  "); err != nil {
-		out.Reset()
-		out.Write(payload)
-	}
-	if out.Len() > maxEmailPayloadBytes {
-		return string(bytes.ToValidUTF8(out.Bytes()[:maxEmailPayloadBytes], nil)) +
-			fmt.Sprintf("\r\n... (truncated; %d bytes total)", out.Len())
+	if err := json.Indent(&out, b, "", "  "); err != nil {
+		return string(b)
 	}
 	return out.String()
+}
+
+func formatMultipart(boundary string, payload []byte) string {
+	if boundary == "" {
+		return "(multipart payload without boundary; retrieve message from the database if needed)"
+	}
+	var b strings.Builder
+	mr := multipart.NewReader(bytes.NewReader(payload), boundary)
+	for {
+		p, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			fmt.Fprintf(&b, "(could not parse remaining multipart data: %v)\r\n", err)
+			break
+		}
+		data, _ := io.ReadAll(p)
+		if p.FileName() != "" {
+			fmt.Fprintf(&b, "[file] field=%q filename=%q type=%q size=%d bytes (not included)\r\n",
+				p.FormName(), p.FileName(), p.Header.Get("Content-Type"), len(data))
+			continue
+		}
+		fmt.Fprintf(&b, "[field] %s:\r\n%s\r\n", p.FormName(), prettyJSON(data))
+	}
+	return b.String()
 }
 
 // SendTest sends a test alert email to verify SMTP configuration. Returns an

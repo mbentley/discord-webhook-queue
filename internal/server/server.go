@@ -19,6 +19,7 @@ import (
 	"github.com/mbentley/discord-webhook-queue/internal/alert"
 	"github.com/mbentley/discord-webhook-queue/internal/config"
 	"github.com/mbentley/discord-webhook-queue/internal/delivery"
+	"github.com/mbentley/discord-webhook-queue/internal/split"
 	"github.com/mbentley/discord-webhook-queue/internal/store"
 )
 
@@ -240,7 +241,12 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	// forwarded to Discord unchanged.
 	query := r.URL.RawQuery
 
-	id, err := s.store.Enqueue(webhookID, webhookToken, contentType, query, body)
+	payloads := []store.Payload{{ContentType: contentType, Body: body}}
+	if s.cfg.SplitOversizedMessages {
+		payloads = splitPayload(webhookID, contentType, body)
+	}
+
+	ids, err := s.store.Enqueue(webhookID, webhookToken, query, payloads)
 	if err != nil {
 		slog.Error("failed to enqueue message", "err", err)
 		http.Error(w, `{"error":"failed to enqueue"}`, http.StatusInternalServerError)
@@ -248,7 +254,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	logAttrs := []any{
-		"id", id,
+		"id", ids[0],
 		"webhook_id", webhookID,
 		"content_type", contentType,
 		"bytes", len(body),
@@ -256,8 +262,38 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	if query != "" {
 		logAttrs = append(logAttrs, "query", query)
 	}
-	slog.Info("message enqueued", logAttrs...)
+	if len(ids) > 1 {
+		logAttrs = append(logAttrs, "parts", len(ids), "last_id", ids[len(ids)-1])
+		slog.Warn("oversized message split into multiple parts", logAttrs...)
+	} else {
+		slog.Info("message enqueued", logAttrs...)
+	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// splitPayload splits a payload that exceeds Discord's length limits. It never
+// loses the message: if splitting isn't possible, or the splitter panics, the
+// original payload is returned unchanged.
+func splitPayload(webhookID, contentType string, body []byte) (payloads []store.Payload) {
+	original := []store.Payload{{ContentType: contentType, Body: body}}
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("message splitter panicked; enqueuing original payload unchanged",
+				"webhook_id", webhookID, "panic", r)
+			payloads = original
+		}
+	}()
+
+	parts, err := split.Split(contentType, body)
+	if err != nil {
+		slog.Warn("message exceeds Discord limits but was not split; Discord will likely reject it",
+			"webhook_id", webhookID, "reason", err)
+	}
+	payloads = make([]store.Payload, len(parts))
+	for i, p := range parts {
+		payloads[i] = store.Payload{ContentType: p.ContentType, Body: p.Body}
+	}
+	return payloads
 }
 
 // statusResponse is the JSON shape returned by GET /status.

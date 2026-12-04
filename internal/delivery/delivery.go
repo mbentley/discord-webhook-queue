@@ -133,11 +133,11 @@ func (e *Engine) Run(ctx context.Context) {
 				slog.Error("failed to mark message sent", "id", msg.ID, "err", err)
 			}
 			e.metrics.MessagesSent.Inc()
-			slog.Info("message delivered",
-				"id", msg.ID,
-				"webhook_id", msg.WebhookID,
-				"retry_count", msg.RetryCount,
-			)
+			attrs := []any{"id", msg.ID, "webhook_id", msg.WebhookID, "retry_count", msg.RetryCount}
+			if msg.Parts > 1 {
+				attrs = append(attrs, "part", fmt.Sprintf("%d/%d", msg.Part, msg.Parts))
+			}
+			slog.Info("message delivered", attrs...)
 			e.transitionToHealthy()
 			// Proactively pause if Discord told us the rate limit window is exhausted.
 			if result.ratePause > 0 {
@@ -181,6 +181,8 @@ func (e *Engine) Run(ctx context.Context) {
 				ReceivedAt:    msg.ReceivedAt,
 				ContentType:   msg.ContentType,
 				Payload:       msg.Payload,
+				Part:          msg.Part,
+				Parts:         msg.Parts,
 				Error:         result.err.Error(),
 				TotalRejected: rejectedCount,
 			})
